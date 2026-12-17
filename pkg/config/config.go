@@ -923,6 +923,13 @@ type Config struct {
 	// Public: Yes
 	LoggingConfigsDir string `yaml:"logging_configs_dir" envconfig:"logging_configs_dir" public:"true"`
 
+	// LoggingConfigFormat selects how the log forwarder is configured: "native" uses the Fluent Bit YAML file
+	// fluent-bit.yaml in the logging configs dir, "legacy" uses the New Relic logging.yml schema.
+	// When empty, native is used if fluent-bit.yaml exists, otherwise legacy.
+	// Default: Empty
+	// Public: Yes
+	LoggingConfigFormat string `yaml:"logging_config_format" envconfig:"logging_config_format" public:"true"`
+
 	// LoggingBinDir folder containing binaries for the log forwarder.
 	// Default: /var/db/newrelic-infra/newrelic-integrations/logging/
 	// Public: Yes
@@ -1600,6 +1607,7 @@ func (config *Config) populateLogConfig() {
 type LogForward struct {
 	Troubleshoot      Troubleshoot
 	ConfigsDir        string
+	ConfigFormat      string
 	HomeDir           string
 	License           string
 	Endpoint          string
@@ -1624,6 +1632,7 @@ func NewLogForward(config *Config, troubleshoot Troubleshoot) LogForward {
 	return LogForward{
 		Troubleshoot:      troubleshoot,
 		ConfigsDir:        config.LoggingConfigsDir,
+		ConfigFormat:      config.LoggingConfigFormat,
 		HomeDir:           config.LoggingHomeDir,
 		License:           config.License,
 		Endpoint:          config.LoggingEndpoint,

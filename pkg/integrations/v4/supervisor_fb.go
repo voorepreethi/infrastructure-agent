@@ -123,6 +123,19 @@ func (c *fBSupervisorConfig) IsLogForwarderAvailable() bool {
 	return true
 }
 
+// baseArgs returns the Fluent Bit command line shared by every config format.
+func (c *fBSupervisorConfig) baseArgs(cfgPath string) []string {
+	return []string{
+		c.getFbPath(),
+		"-c",
+		cfgPath,
+		"-e",
+		c.FluentBitNRLibPath,
+		"-R",
+		c.FluentBitParsersPath,
+	}
+}
+
 func (c *fBSupervisorConfig) getFbPath() string {
 	// manually set conf always has precedence
 	if c.fluentBitExePath != "" {
@@ -185,6 +198,15 @@ func buildFbExecutor(fbIntCfg fBSupervisorConfig, cfgLoader *logs.CfgLoader) fun
 			return nil, errFbNotAvailable
 		}
 
+		format, fErr := cfgLoader.ResolveFormat(func() error { return checkNativeSupport(fbIntCfg.getFbPath()) })
+		if fErr != nil {
+			return nil, fErr
+		}
+
+		if format == logs.FormatNative {
+			return buildNativeExecutor(fbIntCfg, cfgLoader)
+		}
+
 		cfgContent, externalCfg, cErr := cfgLoader.LoadAndFormat()
 		if cErr != nil {
 			return nil, cErr
@@ -204,15 +226,7 @@ func buildFbExecutor(fbIntCfg fBSupervisorConfig, cfgLoader *logs.CfgLoader) fun
 			log.Debugf("Removed %s config temp file.", file)
 		}
 
-		args := []string{
-			fbIntCfg.getFbPath(),
-			"-c",
-			cfgTmpPath,
-			"-e",
-			fbIntCfg.FluentBitNRLibPath,
-			"-R",
-			fbIntCfg.FluentBitParsersPath,
-		}
+		args := fbIntCfg.baseArgs(cfgTmpPath)
 
 		if (externalCfg != logs.FBCfgExternal{} && externalCfg.ParsersFilePath != "") {
 			args = append(args, "-R", externalCfg.ParsersFilePath)
