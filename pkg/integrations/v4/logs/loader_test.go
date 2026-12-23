@@ -527,6 +527,8 @@ func TestScanConfigFiles_GroupsByContentNotExtension(t *testing.T) {
 	addFile(t, dir, "empty.yml", "")
 	addFile(t, dir, "notes.txt", nativeTail)
 	addFile(t, dir, "example.yaml.example", nativeTail)
+	addFile(t, dir, "typo.yaml", "pipline:\n  inputs: []\n")
+	addFile(t, dir, "typo.ymal", nativeTail)
 
 	files, err := NewFolderLoader(newTestConf(dir, disabledTroubleshootCfg, false), idnProvide, hostnameProvider).
 		ScanConfigFiles()
@@ -534,6 +536,11 @@ func TestScanConfigFiles_GroupsByContentNotExtension(t *testing.T) {
 
 	assert.Equal(t, []string{filepath.Join(dir, "a-native.yaml"), filepath.Join(dir, "b-native.yml")}, files.Native)
 	assert.Equal(t, []string{filepath.Join(dir, "c-legacy.yml"), filepath.Join(dir, "d-legacy.yaml")}, files.Legacy)
+	// Reported so the agent can warn: unknown top level key, or an extension that is not yml/yaml. Empty files and
+	// *.example files are not.
+	assert.Equal(t, []string{
+		filepath.Join(dir, "notes.txt"), filepath.Join(dir, "typo.yaml"), filepath.Join(dir, "typo.ymal"),
+	}, files.Ignored)
 }
 
 func TestBuildNative(t *testing.T) {

@@ -3,6 +3,7 @@
 package logs
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -90,6 +91,9 @@ func classifyYAML(content []byte) (fileKind, error) {
 type ConfigFiles struct {
 	Native []string
 	Legacy []string
+	// Ignored are files in the folder that are not used: a YAML file with none of the keys we know, or a file
+	// whose extension is not .yml or .yaml. Empty files and *.example files are not listed.
+	Ignored []string
 }
 
 // ScanConfigFiles lists the YAML files (*.yml, *.yaml) in the logging configs folder, top level only, and
@@ -108,6 +112,12 @@ func (l *CfgLoader) ScanConfigFiles() (ConfigFiles, error) {
 
 	for _, file := range files {
 		if ext := strings.ToLower(filepath.Ext(file)); ext != ".yml" && ext != ".yaml" {
+			if ext != ".example" {
+				if abs, aErr := filepath.Abs(file); aErr == nil {
+					found.Ignored = append(found.Ignored, abs)
+				}
+			}
+
 			continue
 		}
 
@@ -132,11 +142,15 @@ func (l *CfgLoader) ScanConfigFiles() (ConfigFiles, error) {
 		case kindLegacy:
 			found.Legacy = append(found.Legacy, abs)
 		case kindOther:
+			if len(bytes.TrimSpace(content)) > 0 {
+				found.Ignored = append(found.Ignored, abs)
+			}
 		}
 	}
 
 	sort.Strings(found.Native)
 	sort.Strings(found.Legacy)
+	sort.Strings(found.Ignored)
 
 	return found, nil
 }
@@ -272,6 +286,12 @@ func (l *CfgLoader) BuildNative() (content []byte, includes []string, err error)
 	if len(files.Legacy) > 0 {
 		return nil, nil, fmt.Errorf("%w: %s. Remove them or set logging_config_format to %q",
 			ErrLegacyWithNative, strings.Join(files.Legacy, ", "), FormatLegacy)
+	}
+
+	if len(files.Ignored) > 0 {
+		loaderLogger.WithField("files", files.Ignored).
+			Warn("Files in the logging configs folder are not used: no Fluent Bit top level key was found, " +
+				"or the extension is not .yml or .yaml. Check for typos.")
 	}
 
 	if len(files.Native) == 0 {
