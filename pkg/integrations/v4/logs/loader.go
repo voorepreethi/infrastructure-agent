@@ -125,6 +125,12 @@ func (l *CfgLoader) loadFileCfgs(file string) (cfgs LogsCfg, ok bool) {
 		return nil, false
 	}
 
+	// native Fluent Bit files can live in the same folder, they are only used when logging_config_format is native.
+	if kind, cErr := classifyYAML(content); cErr == nil && kind == kindNative {
+		loaderLogger.WithField("file", file).Debug("Ignoring native Fluent Bit config file in legacy mode.")
+		return nil, true
+	}
+
 	// each file may contain several log entries
 	fileCfgs, err := l.parseYAML(content)
 	if err != nil {

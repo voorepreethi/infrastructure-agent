@@ -8,14 +8,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/newrelic/infrastructure-agent/internal/integrations/v4/executor"
-	"github.com/newrelic/infrastructure-agent/pkg/disk"
 	"github.com/newrelic/infrastructure-agent/pkg/integrations/v4/logs"
 )
 
@@ -24,9 +22,10 @@ const (
 	nativeMinMajor = 3
 	nativeMinMinor = 2
 
-	nativeTempFolderName = "native"
-	fbCommandTimeout     = 15 * time.Second
-	generatedFilePerms   = 0o600
+	// Fluent Bit picks YAML or classic by the file extension, so the temp file has to end in .yaml. The name still
+	// starts with fbConfigTempFilePrefix, so it is pruned together with the classic temp files.
+	nativeTempFilePattern = fbConfigTempFilePrefix + "*.yaml"
+	fbCommandTimeout      = 15 * time.Second
 )
 
 var fbVersionRegex = regexp.MustCompile(`[vV](\d+)\.(\d+)`)
@@ -67,42 +66,34 @@ func checkNativeSupport(fbPath string) error {
 	return nil
 }
 
-// buildNativeExecutor writes the agent-owned entry and managed files in the agent temp folder, validates the
-// result with a Fluent Bit dry run, and prepares the process that runs against the entry file.
+// buildNativeExecutor writes the agent-generated native config to one temp file, validates it with a Fluent Bit
+// dry run, and prepares the process that runs against it. The temp file is created and pruned like the classic one.
 func buildNativeExecutor(fbIntCfg fBSupervisorConfig, cfgLoader *logs.CfgLoader) (Executor, error) {
-	dir, err := filepath.Abs(filepath.Join(fbIntCfg.ConfTemporaryFolder, nativeTempFolderName))
-	if err != nil {
-		return nil, fmt.Errorf("resolving native config folder: %w", err)
-	}
-
-	if err = disk.MkdirAll(dir, temporaryFolderPermissions); err != nil {
-		return nil, fmt.Errorf("failed to create folder for native fluent-bit config: %w", err)
-	}
-
-	entryPath := filepath.Join(dir, logs.NativeEntryFileName)
-	managedPath := filepath.Join(dir, logs.NativeManagedFileName)
-
-	entry, managed, err := cfgLoader.BuildNative(managedPath)
+	content, customerFiles, err := cfgLoader.BuildNative()
 	if err != nil {
 		return nil, err
 	}
 
-	// Managed first, so the entry file never points to a missing include.
-	if err = writeFileAtomic(managedPath, managed); err != nil {
-		return nil, fmt.Errorf("writing managed fluent-bit config: %w", err)
+	cfgTmpPath, err := saveToTempFileWithPattern(fbIntCfg.ConfTemporaryFolder, nativeTempFilePattern, content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temporary native fluent-bit config file: %w", err)
 	}
 
-	if err = writeFileAtomic(entryPath, entry); err != nil {
-		return nil, fmt.Errorf("writing entry fluent-bit config: %w", err)
+	removed, err := removeFbConfigTempFiles(fbIntCfg.ConfTemporaryFolder, MaxNumberOfFbConfigTempFiles)
+	if err != nil {
+		sFBLogger.WithError(err).Warn("Failed removing config temp files.")
+	}
+
+	for _, file := range removed {
+		sFBLogger.Debugf("Removed %s config temp file.", file)
 	}
 
 	sFBLogger.
-		WithField("entry", entryPath).
-		WithField("managed", managedPath).
-		WithField("customer", cfgLoader.NativeBaseFile()).
+		WithField("config", cfgTmpPath).
+		WithField("customer_files", customerFiles).
 		Info("Using native Fluent Bit configuration.")
 
-	args := fbIntCfg.baseArgs(entryPath)
+	args := fbIntCfg.baseArgs(cfgTmpPath)
 	env := map[string]string{"NR_LICENSE_KEY_ENV_VAR": cfgLoader.GetLicenseKey()}
 
 	if err = fbDryRun(args, env); err != nil {
@@ -142,43 +133,6 @@ func fbDryRun(args []string, env map[string]string) error {
 
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("native Fluent Bit config is invalid, not starting: %w: %s", err, strings.TrimSpace(out.String()))
-	}
-
-	return nil
-}
-
-// writeFileAtomic replaces path in one step, so Fluent Bit never reads a half-written file.
-func writeFileAtomic(path string, content []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp")
-	if err != nil {
-		return fmt.Errorf("creating temporary file: %w", err)
-	}
-
-	tmpName := tmp.Name()
-
-	if _, err = tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-
-		return fmt.Errorf("writing temporary file: %w", err)
-	}
-
-	if err = tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-
-		return fmt.Errorf("closing temporary file: %w", err)
-	}
-
-	if err = os.Chmod(tmpName, generatedFilePerms); err != nil {
-		_ = os.Remove(tmpName)
-
-		return fmt.Errorf("setting file permissions: %w", err)
-	}
-
-	if err = os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-
-		return fmt.Errorf("replacing file: %w", err)
 	}
 
 	return nil

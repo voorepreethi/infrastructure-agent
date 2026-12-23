@@ -2033,7 +2033,7 @@ func TestNewFbConfForTargetFileCount(t *testing.T) {
 					File: "./*.go", // we count the number of go files in /pkg/integrations/v4/logs/ folder
 				},
 			},
-			11,
+			12,
 		},
 		{
 			"Target File Count test-2 for Non-file path config",

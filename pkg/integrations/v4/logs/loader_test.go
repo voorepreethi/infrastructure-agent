@@ -3,6 +3,7 @@
 package logs
 
 import (
+	"errors"
 	"io/ioutil"
 	"os"
 	"path/filepath"
@@ -470,4 +471,209 @@ func (m *mockHostnameResolver) Long() string {
 func addFile(t *testing.T, dir, name, contents string) {
 	filePath := filepath.Join(dir, name)
 	require.NoError(t, ioutil.WriteFile(filePath, []byte(contents), 0666))
+}
+
+const (
+	nativeTail = "pipeline:\n  inputs:\n    - name: tail\n      path: /tmp/a.log\n"
+	nativeSvc  = "service:\n  flush: 1\n"
+	legacyLogs = "logs:\n  - name: x\n    file: /tmp/x.log\n"
+)
+
+func TestClassifyYAML(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		content string
+		want    fileKind
+		wantErr bool
+	}{
+		{name: "legacy", content: legacyLogs, want: kindLegacy},
+		{name: "native pipeline", content: nativeTail, want: kindNative},
+		{name: "native service only", content: nativeSvc, want: kindNative},
+		{name: "native includes only", content: "includes:\n  - other.yaml\n", want: kindNative},
+		{name: "empty", content: "", want: kindOther},
+		{name: "comments only", content: "# nothing here\n", want: kindOther},
+		{name: "unknown keys", content: "foo: bar\n", want: kindOther},
+		{name: "legacy and native in one file", content: legacyLogs + nativeTail, wantErr: true},
+		{name: "invalid yaml", content: "pipeline: [unclosed\n", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := classifyYAML([]byte(tc.content))
+			if tc.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestScanConfigFiles_GroupsByContentNotExtension(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	addFile(t, dir, "b-native.yml", nativeSvc)
+	addFile(t, dir, "a-native.yaml", nativeTail)
+	addFile(t, dir, "c-legacy.yml", legacyLogs)
+	addFile(t, dir, "d-legacy.yaml", legacyLogs)
+	addFile(t, dir, "empty.yml", "")
+	addFile(t, dir, "notes.txt", nativeTail)
+	addFile(t, dir, "example.yaml.example", nativeTail)
+
+	files, err := NewFolderLoader(newTestConf(dir, disabledTroubleshootCfg, false), idnProvide, hostnameProvider).
+		ScanConfigFiles()
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{filepath.Join(dir, "a-native.yaml"), filepath.Join(dir, "b-native.yml")}, files.Native)
+	assert.Equal(t, []string{filepath.Join(dir, "c-legacy.yml"), filepath.Join(dir, "d-legacy.yaml")}, files.Legacy)
+}
+
+func TestBuildNative(t *testing.T) {
+	t.Parallel()
+
+	t.Run("includes every native file and adds the output", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		addFile(t, dir, "two.yml", nativeSvc)
+		addFile(t, dir, "one.yaml", nativeTail)
+
+		content, includes, err := NewFolderLoader(newTestConf(dir, disabledTroubleshootCfg, false), idnProvide, hostnameProvider).
+			BuildNative()
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{filepath.Join(dir, "one.yaml"), filepath.Join(dir, "two.yml")}, includes)
+		assert.Contains(t, string(content), "- "+filepath.Join(dir, "one.yaml"))
+		assert.Contains(t, string(content), "- "+filepath.Join(dir, "two.yml"))
+		assert.Contains(t, string(content), "name: newrelic")
+		assert.Contains(t, string(content), "licensekey: ${NR_LICENSE_KEY_ENV_VAR}")
+		assert.NotContains(t, string(content), "license\n", "the key itself must never be written")
+	})
+
+	t.Run("legacy config next to native fails", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		addFile(t, dir, "native.yaml", nativeTail)
+		addFile(t, dir, "logging.yml", legacyLogs)
+
+		_, _, err := NewFolderLoader(newTestConf(dir, disabledTroubleshootCfg, false), idnProvide, hostnameProvider).
+			BuildNative()
+		require.ErrorIs(t, err, ErrLegacyWithNative)
+		assert.Contains(t, err.Error(), filepath.Join(dir, "logging.yml"))
+	})
+
+	t.Run("no native file fails", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		addFile(t, dir, "empty.yml", "")
+
+		_, _, err := NewFolderLoader(newTestConf(dir, disabledTroubleshootCfg, false), idnProvide, hostnameProvider).
+			BuildNative()
+		require.ErrorIs(t, err, ErrNoNativeFiles)
+	})
+}
+
+func TestResolveFormat(t *testing.T) {
+	t.Parallel()
+
+	supported := func() error { return nil }
+	unsupported := func() error { return errors.New("too old") }
+
+	cases := []struct {
+		name      string
+		format    string
+		supported func() error
+		want      string
+		wantErr   bool
+	}{
+		{name: "unset is legacy", format: "", supported: supported, want: FormatLegacy},
+		{name: "legacy", format: "legacy", supported: supported, want: FormatLegacy},
+		{name: "native", format: "native", supported: supported, want: FormatNative},
+		{name: "native is case and space insensitive", format: " Native ", supported: supported, want: FormatNative},
+		{name: "native but fluent bit too old", format: "native", supported: unsupported, wantErr: true},
+		{name: "unknown value", format: "yaml", supported: supported, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			conf := newTestConf(t.TempDir(), disabledTroubleshootCfg, false)
+			conf.ConfigFormat = tc.format
+
+			got, err := NewFolderLoader(conf, idnProvide, hostnameProvider).ResolveFormat(tc.supported)
+			if tc.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestLoadAll_LegacyModeIgnoresNativeFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	addFile(t, dir, "native.yaml", nativeTail)
+	addFile(t, dir, "native-too.yml", nativeSvc)
+	addFile(t, dir, "legacy.yml", legacyLogs)
+
+	cfg, ok := NewFolderLoader(newTestConf(dir, disabledTroubleshootCfg, false), idnProvide, hostnameProvider).LoadAll()
+	require.True(t, ok)
+	require.Len(t, cfg.Inputs, 1, "only the legacy file produces an input")
+	assert.Equal(t, "/tmp/x.log", cfg.Inputs[0].Path)
+
+	_, statErr := os.Stat(filepath.Join(dir, "native.yaml"))
+	require.NoError(t, statErr, "native files are left untouched")
+}
+
+func TestRootNativeFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	addFile(t, dir, "main.yaml", "includes:\n  - extra.yml\n  - parts/*.yaml\npipeline:\n  inputs: []\n")
+	addFile(t, dir, "extra.yml", nativeTail)
+	addFile(t, dir, "standalone.yaml", nativeTail)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "parts"), 0o755))
+	addFile(t, filepath.Join(dir, "parts"), "p1.yaml", nativeTail)
+
+	all := []string{
+		filepath.Join(dir, "extra.yml"),
+		filepath.Join(dir, "main.yaml"),
+		filepath.Join(dir, "standalone.yaml"),
+		filepath.Join(dir, "parts", "p1.yaml"),
+	}
+
+	roots, included := rootNativeFiles(all)
+
+	assert.Equal(t, []string{filepath.Join(dir, "main.yaml"), filepath.Join(dir, "standalone.yaml")}, roots)
+	assert.ElementsMatch(t, []string{filepath.Join(dir, "extra.yml"), filepath.Join(dir, "parts", "p1.yaml")}, included)
+}
+
+func TestRootNativeFiles_Cycle(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	addFile(t, dir, "a.yaml", "includes:\n  - b.yaml\n")
+	addFile(t, dir, "b.yaml", "includes:\n  - a.yaml\n")
+
+	all := []string{filepath.Join(dir, "a.yaml"), filepath.Join(dir, "b.yaml")}
+	roots, included := rootNativeFiles(all)
+
+	assert.Equal(t, all, roots, "a cycle is left for Fluent Bit to report")
+	assert.Empty(t, included)
 }

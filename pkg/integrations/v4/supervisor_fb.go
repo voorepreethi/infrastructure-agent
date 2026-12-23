@@ -31,6 +31,8 @@ const (
 	FbConfTempFolderNameDefault      = "fb"
 	temporaryFolderPermissions       = 0o755
 	MaxNumberOfFbConfigTempFiles int = 50
+
+	fbConfigTempFilePrefix = "nr_fb_config"
 )
 
 var (
@@ -248,6 +250,12 @@ func buildFbExecutor(fbIntCfg fBSupervisorConfig, cfgLoader *logs.CfgLoader) fun
 
 // returns the file name
 func saveToTempFile(tempDir string, config []byte) (string, error) {
+	return saveToTempFileWithPattern(tempDir, fbConfigTempFilePrefix, config)
+}
+
+// saveToTempFileWithPattern is saveToTempFile with a custom os.CreateTemp pattern. The pattern has to start with
+// fbConfigTempFilePrefix, so the old files are cleaned up the same way.
+func saveToTempFileWithPattern(tempDir, pattern string, config []byte) (string, error) {
 	// ensure that tempdir exists and is safe to reuse
 	err := disk.MkdirAll(tempDir, temporaryFolderPermissions)
 	if err != nil {
@@ -255,7 +263,7 @@ func saveToTempFile(tempDir string, config []byte) (string, error) {
 	}
 
 	// create it
-	file, err := os.CreateTemp(tempDir, "nr_fb_config")
+	file, err := os.CreateTemp(tempDir, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -329,7 +337,7 @@ func readFbConfigTempFilesFromTempDirectory(tempDir string) ([]fs.DirEntry, erro
 	var fbConfigTempFiles []fs.DirEntry
 
 	for _, file := range files {
-		if !file.IsDir() && strings.HasPrefix(file.Name(), "nr_fb_config") {
+		if !file.IsDir() && strings.HasPrefix(file.Name(), fbConfigTempFilePrefix) {
 			fbConfigTempFiles = append(fbConfigTempFiles, file)
 		}
 	}
